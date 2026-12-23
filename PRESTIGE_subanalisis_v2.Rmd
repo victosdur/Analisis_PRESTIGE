@@ -1,0 +1,288 @@
+---
+title: "PRESTIGE: subanálisis de biomarcadores basales"
+subtitle: "Valor pronóstico, tratamiento y capacidad discriminativa"
+lang: es
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+params:
+  data_file: "data.xlsx"
+  data_sheet: 1
+  abc_file: ""
+  abc_stroke: "ABC_Stroke"
+  abc_bleeding: "ABC_Bleeding"
+  date_is: ""
+  date_ich: ""
+  date_death: ""
+  censor_date: ""
+  dates_verified: false
+  endpoints_verified: false
+---
+
+# Objetivos y alcance
+
+Análisis exploratorio del subestudio de biomarcadores de PRESTIGE. Se evalúa la asociación de biomarcadores basales con ictus isquémico e ICH recurrente, su ajuste por tratamiento aleatorizado y la modificación del efecto del tratamiento. La discriminación se compara descriptivamente con escalas clínicas. No se pretende derivar una regla de decisión terapéutica validada. Los eventos escasos implican incertidumbre elevada; no se seleccionarán puntos de corte ni covariables por significación estadística.
+
+# Preparación y configuración
+
+Colocar `data.xlsx` junto al Rmd y pulsar Knit, o ejecutar `rmarkdown::render("PRESTIGE_subanalisis.Rmd")`. La importación se realiza en cada ejecución. Los parámetros `data_file` y `data_sheet` permiten cambiar el archivo y la hoja. Instalar previamente los paquetes indicados. El codebook recibido no contiene definiciones utilizables. Revisar la correspondencia de `is_event` e `ich_event` con los desenlaces adjudicados, la codificación y la ventana de observación antes de establecer `endpoints_verified = TRUE`. Los resultados sin esta confirmación son provisionales. No se presume que `ist_event` sea equivalente a `is_event`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=FALSE, fig.width=8, fig.height=5)
+pkgs <- c("readxl", "logistf", "pROC", "survival", "coxphf", "knitr")
+missing_pkgs <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
+if(length(missing_pkgs)) stop("Instalar: ", paste(missing_pkgs, collapse=", "))
+if(!file.exists(params$data_file)) stop("No se encuentra el Excel: ", params$data_file, ". Colocarlo junto al Rmd o indicar su ruta en data_file.")
+data <- as.data.frame(readxl::read_excel(params$data_file, sheet=params$data_sheet, .name_repair="unique", guess_max=10000))
+if(!nrow(data)) stop("La hoja seleccionada está vacía")
+if(!"patient_id" %in% names(data) && "mnpaid" %in% names(data)) data$patient_id <- as.character(data$mnpaid)
+if(!"patient_id" %in% names(data)) stop("Falta identificador patient_id o mnpaid")
+data$patient_id <- trimws(as.character(data$patient_id))
+if(anyNA(data$patient_id) || any(!nzchar(data$patient_id)) || anyDuplicated(data$patient_id)) stop("Identificadores ausentes o duplicados")
+if(!"treatment" %in% names(data) && "mnp_arm_gr" %in% names(data)) data$treatment <- data$mnp_arm_gr
+if("cha2ds2" %in% names(data)) data$CHA2DS2_VASc <- data$cha2ds2
+if("hasbled" %in% names(data)) data$HAS_BLED <- data$hasbled
+# Opcional: Excel independiente con scores originales ya calculados.
+if(nzchar(params$abc_file)) {
+ if(!file.exists(params$abc_file)) stop("No se encuentra abc_file")
+ abc <- as.data.frame(readxl::read_excel(params$abc_file))
+ if(!"patient_id" %in% names(abc)) stop("abc_file requiere patient_id")
+ abc$patient_id <- trimws(as.character(abc$patient_id))
+ if(anyNA(abc$patient_id)||any(!nzchar(abc$patient_id))||anyDuplicated(abc$patient_id)) stop("IDs ABC inválidos o duplicados")
+ if(any(!abc$patient_id %in% data$patient_id)) stop("IDs ABC no encontrados en data.xlsx")
+ for(v in intersect(c(params$abc_stroke,params$abc_bleeding),names(abc))) {
+  if(v %in% names(data)) stop("Score duplicado entre archivos: ",v)
+  data[[v]] <- abc[[v]][match(data$patient_id,abc$patient_id)]
+ }
+}
+d <- as.data.frame(data)
+required <- c("patient_id","treatment","is_event","ich_event","tpni","crpus","ntbnp","gdf15","tpni_loq","gdf15_loq","cha2ds2","hasbled")
+if(length(setdiff(required,names(d)))) stop("Faltan columnas: ",paste(setdiff(required,names(d)),collapse=", "))
+if(anyNA(d$patient_id)||anyDuplicated(d$patient_id)) stop("Revisar identificadores: deben ser únicos y completos")
+fmt <- function(x) ifelse(is.finite(x),formatC(x,digits=2,format="f"),"NE")
+show <- function(x) knitr::kable(x, digits=3, row.names=FALSE)
+# Editar estos diccionarios si la auditoría revela otras etiquetas.
+yes <- c("1","yes","y","si","sí","true")
+no <- c("0","no","n","false")
+binary <- function(x) {
+ z <- tolower(trimws(as.character(x))); z[z %in% c("", "na", "n/a")] <- NA
+ unknown <- setdiff(unique(z[!is.na(z)]),c(yes,no))
+ if(length(unknown)) stop("Codificación no reconocida: ",paste(unknown,collapse=", "))
+ ifelse(is.na(z),NA_integer_,as.integer(z %in% yes))
+}
+num <- function(x) {
+ if(!is.numeric(x)) stop("Se esperaba una variable numérica; revisar importación")
+ as.numeric(x)
+}
+log2pos <- function(x) {x <- num(x); x[!is.finite(x)|x<=0] <- NA_real_; log2(x)}
+```
+
+# Auditoría de datos
+
+```{r audit}
+show(data.frame(variable=names(d), clase=vapply(d,function(x) class(x)[1],""), ausentes=vapply(d,function(x) sum(is.na(x)),integer(1))))
+for(v in intersect(c("treatment","mnp_arm_gr","is_event","ist_event","ich_event","bleed_event","dsdecod"),names(d))) {
+ cat("\n",v,"\n"); print(table(d[[v]],useNA="always"))
+}
+```
+
+```{r prepare}
+d$arm <- factor(toupper(trimws(as.character(d$treatment))),levels=c("CONTROL","DOAC"))
+if(anyNA(d$arm)) stop("Brazo desconocido o ausente")
+d$is <- binary(d$is_event); d$ich <- binary(d$ich_event)
+if(!params$endpoints_verified) cat("ADVERTENCIA: desenlaces pendientes de validación clínica y documental.\n")
+for(y in c("is","ich")) print(table(d$arm,d[[y]],useNA="always"))
+expected <- matrix(c(8,1,1,5),nrow=2,dimnames=list(c("CONTROL","DOAC"),c("is","ich")))
+observed <- sapply(c("is","ich"),function(y) tapply(d[[y]],d$arm,function(x) sum(x==1,na.rm=TRUE)))
+if(!all(observed==expected)) warning("Los recuentos difieren del correo: revisar antes de interpretar")
+markers <- c(TnI_hs="tpni",hsCRP="crpus",NT_proBNP="ntbnp",GDF15="gdf15",TnI_LOQ="tpni_loq",GDF15_LOQ="gdf15_loq")
+for(m in names(markers)) d[[m]] <- log2pos(d[[markers[[m]]]])
+show(do.call(rbind,lapply(names(markers),function(m) data.frame(marcador=m, n=sum(!is.na(d[[m]])), excluidos=sum(is.na(d[[m]])), mediana=median(d[[markers[[m]]]],na.rm=TRUE)))))
+```
+
+Los biomarcadores se transforman en log2: la OR representa el cambio por duplicación de concentración. Los valores no positivos o no finitos se excluyen y se contabilizan. Se utilizan casos completos por modelo, sin imputar desenlaces. Las variantes LOQ se consideran sensibilidades, no mediciones intercambiables hasta confirmar su definición y unidades. Se comprobará que la extracción basal precede a la aleatorización.
+
+```{r baseline_dates}
+if(all(c("bbdat","mnp_arm_assigndate","ichdat") %in% names(d))) {
+ print(summary(as.numeric(difftime(d$mnp_arm_assigndate,d$bbdat,units="days"))))
+ print(summary(as.numeric(difftime(d$mnp_arm_assigndate,d$ichdat,units="days"))))
+ cat("Extracciones posteriores a aleatorización:",sum(d$bbdat>d$mnp_arm_assigndate,na.rm=TRUE),"\n")
+ if(any(d$bbdat>d$mnp_arm_assigndate,na.rm=TRUE)) warning("Revisar muestras posteriores a aleatorización antes de interpretar; no se excluyen automáticamente")
+}
+```
+
+# A. Asociación y ajuste por tratamiento
+
+Se utiliza regresión logística de Firth para reducir sesgo por datos escasos y separación. El análisis principal exploratorio preespecificado para este informe es TnI-hs con ictus isquémico y hsCRP con ICH; el resto son análisis secundarios. No se incluyen múltiples covariables clínicas dada la escasez de eventos. El modelo crudo y ajustado se calculan sobre idénticos pacientes. IC95% y p de perfil penalizado. Las OR no son riesgos relativos. La logística ignora duración del seguimiento y no estima riesgo a un horizonte fijo.
+
+```{r firth}
+fit_firth <- function(z,formula,term,model,y,m) {
+ out <- data.frame(outcome=y, marcador=m, modelo=model,n=nrow(z),eventos=sum(z$y==1), OR=NA_real_,LI=NA_real_,LS=NA_real_,p=NA_real_,nota="")
+ if(nrow(z)<3 || length(unique(z$y))<2 || length(unique(z$x))<2) {out$nota <- "Sin variación suficiente"; return(out)}
+ tryCatch({
+  mm <- model.matrix(formula,z)
+  if(qr(mm)$rank<ncol(mm)) stop("Modelo no identificable")
+  f <- logistf::logistf(formula,data=z,pl=TRUE)
+  j <- match(term,names(coef(f))); if(is.na(j)) stop("Término no estimable")
+  out[1,c("OR","LI","LS","p")] <- list(exp(coef(f)[j]),exp(f$ci.lower[j]),exp(f$ci.upper[j]),f$prob[j])
+  out
+ },error=function(e){out$nota <- conditionMessage(e);out})
+}
+get_z <- function(y,m) na.omit(data.frame(y=d[[y]],x=d[[m]],arm=d$arm))
+res <- do.call(rbind,lapply(c("is","ich"),function(y) do.call(rbind,lapply(names(markers),function(m){
+ z <- get_z(y,m)
+ rbind(fit_firth(z,y~x,"x","Crudo",y,m),fit_firth(z,y~x+arm,"x","Ajustado",y,m))
+}))))
+show(res)
+```
+
+```{r interpret_a, results='asis'}
+interpret <- function(r,measure="OR") {
+ if(!is.finite(r$OR)||!is.finite(r$LI)||!is.finite(r$LS)) return("Estimación o intervalo no disponible; no interpretable.")
+ paste0(measure," ",fmt(r$OR)," (IC95% ",fmt(r$LI),"–",fmt(r$LS),"); ",if(r$OR>1) "estimación en dirección de mayor riesgo relativo en la escala del modelo" else if(r$OR<1) "estimación en dirección inversa" else "estimación nula", ". ",if(r$LI<=1 && r$LS>=1) "El intervalo incluye 1; los datos no permiten descartar ausencia de asociación." else "El intervalo excluye 1, sin corregir por multiplicidad; requiere confirmación.")
+}
+for(pair in list(c("is","TnI_hs"),c("ich","hsCRP"))) {
+ r <- subset(res,outcome==pair[1]&marcador==pair[2]); cat("\n\n**",pair[2]," / ",pair[1],".** ",interpret(r[1,])," Tras ajustar por tratamiento: ",interpret(r[2,])," (",r$n[2]," pacientes, ",r$eventos[2]," eventos).\n",sep="")
+}
+```
+
+## Sensibilidad por brazo e interacción
+
+Los modelos estratificados son descriptivos. Un evento en un brazo no permite estimar de forma robusta la pendiente. La interacción estima la razón de OR por duplicación entre DOAC y control, no una diferencia absoluta de riesgos. No se interpreta la diferencia entre significaciones de modelos estratificados como interacción. Se centra el biomarcador para facilitar la interpretación del efecto principal del tratamiento.
+
+```{r interaction}
+pairs <- list(c("is","TnI_hs"),c("ich","hsCRP"))
+inter <- do.call(rbind,lapply(pairs,function(p){
+ z <- get_z(p[1],p[2]); z$x <- z$x-median(z$x)
+ rbind(fit_firth(z[z$arm=="CONTROL",],y~x,"x","CONTROL",p[1],p[2]),fit_firth(z[z$arm=="DOAC",],y~x,"x","DOAC",p[1],p[2]),fit_firth(z,y~x*arm,"x:armDOAC","Interacción",p[1],p[2]))
+}))
+show(inter)
+```
+
+```{r interpret_inter,results='asis'}
+for(i in which(inter$modelo=="Interacción")) cat("\n\n**",inter$marcador[i],":** ",interpret(inter[i,],"Razón de OR DOAC/control")," La escasez de eventos impide establecer una regla terapéutica, incluso si el intervalo excluye 1.\n",sep="")
+```
+
+# B. Tiempo hasta evento
+
+El resumen contiene `ichdat` (posible ICH índice), `mnp_arm_assigndate` y fechas administrativas, pero no identifica fechas de eventos posteriores. No se deben sustituir por fecha de fin de estudio. Para evaluar tratamiento y biomarcadores basales, el origen apropiado es la aleatorización; utilizar ICH índice como origen requiere entrada tardía en la aleatorización y una pregunta distinta. Se necesitan fecha del primer evento por tipo, última fecha de seguimiento válido por desenlace y fecha de muerte. Se propone Cox de causa específica, censurando muerte sin evento previo, y penalización de Firth por escasez de eventos. No equivale a incidencia acumulada con riesgos competitivos. No se estimará si la cronología no está validada.
+
+```{r survival}
+needed <- c(params$date_is,params$date_ich,params$date_death,params$censor_date,"mnp_arm_assigndate")
+cox_results <- NULL
+if(!params$dates_verified || !params$endpoints_verified || any(!nzchar(needed)) || !all(needed %in% names(d))) {
+ cat("No ejecutable: faltan fechas verificadas o confirmación de desenlaces. Configurar parámetros del YAML cuando se reciban.")
+} else {
+ asday <- function(x) {if(inherits(x,"Date")||inherits(x,"POSIXt")) return(as.Date(x)); if(is.character(x)) return(as.Date(x,format="%Y-%m-%d")); stop("Convertir fechas a Date previamente")}
+ start <- asday(d$mnp_arm_assigndate); censor <- asday(d[[params$censor_date]]); death <- asday(d[[params$date_death]])
+ for(p in pairs) {
+  ev <- asday(d[[if(p[1]=="is") params$date_is else params$date_ich]])
+  status <- d[[p[1]]]
+  if(anyNA(start)||anyNA(censor)||any(censor<start)||any(death<start,na.rm=TRUE)||any(status==1 & is.na(ev),na.rm=TRUE)||any(status==0 & !is.na(ev),na.rm=TRUE)||any(ev<start|ev>censor|ev>death,na.rm=TRUE)) {cat("Cronología incoherente para",p[1],"; omitido.\n");next}
+  end <- pmin(censor,death,ev,na.rm=TRUE)
+  z <- na.omit(data.frame(time=as.numeric(end-start),y=status,x=d[[p[2]]],arm=d$arm))
+  if(any(z$time<=0)||length(unique(z$y))<2) {cat("Tiempos nulos o eventos insuficientes para",p[1],"\n");next}
+  f <- tryCatch(coxphf::coxphf(survival::Surv(time,y)~x+arm,data=z),error=function(e){message(conditionMessage(e));NULL})
+  if(!is.null(f)) {
+   r <- data.frame(outcome=p[1],marcador=p[2],n=nrow(z),eventos=sum(z$y),OR=exp(f$coefficients[1]),LI=f$ci.lower[1],LS=f$ci.upper[1],p=f$prob[1]); cox_results <- rbind(cox_results,r)
+  }
+ }
+ if(!is.null(cox_results)) {tab <- cox_results; names(tab)[names(tab)=="OR"] <- "HR";show(tab)}
+}
+```
+
+```{r cox_text,results='asis'}
+if(is.null(cox_results)) cat("No hay estimaciones de supervivencia interpretables con la configuración actual.") else for(i in seq_len(nrow(cox_results))) cat("\n\n",cox_results$marcador[i],": ",interpret(cox_results[i,],"HR de causa específica")," La proporcionalidad de riesgos no queda establecida con estos pocos eventos.\n",sep="")
+```
+
+# C. Discriminación: curvas ROC y AUC
+
+Se calcula AUC empírica con dirección fijada de antemano (mayor valor, mayor riesgo), evitando optimismo por inversión automática. IC95% DeLong y sensibilidad bootstrap estratificado por evento (2000 réplicas). Con pocos eventos ambos intervalos pueden ser inestables. Se presentan ambos scores clásicos y ambos ABC frente a cada desenlace, aunque las comparaciones clínicamente prioritarias son ABC-Stroke/CHA2DS2-VASc para ictus y ABC-Bleeding/HAS-BLED para sangrado. ICH recurrente no equivale necesariamente al desenlace original de sangrado mayor del ABC. No se reconstruyen ABC sin fórmula validada, unidades y componentes completos. Los scores ABC no están calculados en el Excel original. Se detectan automáticamente las columnas ABC_Stroke y ABC_Bleeding si se añaden a data.xlsx, o se incorporan mediante abc_file (Excel con patient_id y scores originales). Confirmar ecuación publicada, unidades, ensayo, transformaciones y coeficientes antes de incorporarlos. No se calcula ninguna aproximación. El desenlace bleed_event no se considera sangrado mayor sin confirmación documental. AUC marginal, no ajustada por tratamiento ni validación de un modelo nuevo. No se hacen contrastes formales de AUC.
+
+```{r auc}
+set.seed(2026)
+scores <- c(TnI_hs="tpni",hsCRP="crpus",NT_proBNP="ntbnp",GDF15="gdf15",CHA2DS2_VASc="CHA2DS2_VASc",HAS_BLED="HAS_BLED",ABC_Stroke=params$abc_stroke,ABC_Bleeding=params$abc_bleeding)
+auc_one <- function(y,s,idx=seq_len(nrow(d)),boot=TRUE) {
+ v <- scores[[s]]; r <- data.frame(outcome=y,predictor=s,n=NA_integer_,eventos=NA_integer_,AUC=NA_real_,LI=NA_real_,LS=NA_real_,boot_LI=NA_real_,boot_LS=NA_real_,nota="")
+ if(!nzchar(v)||!v %in% names(d)){r$nota <- "No disponible: columna ausente (ABC requiere cálculo original)";return(r)}
+ z <- na.omit(data.frame(y=d[[y]][idx],x=num(d[[v]])[idx]));z <- z[is.finite(z$x),];r$n <- nrow(z);r$eventos <- sum(z$y)
+ if(length(unique(z$y))<2){r$nota <- "Sin ambas clases";return(r)}
+ tryCatch({
+  roc <- pROC::roc(z$y,z$x,levels=c(0,1),direction="<",quiet=TRUE)
+  r$AUC <- as.numeric(pROC::auc(roc))
+  if(min(table(z$y))>=2) {
+   ci <- pROC::ci.auc(roc,method="delong");r$LI <- ci[1];r$LS <- ci[3]
+   if(boot){ci <- pROC::ci.auc(roc,method="bootstrap",boot.n=2000,boot.stratified=TRUE);r$boot_LI <- ci[1];r$boot_LS <- ci[3]}
+  } else r$nota <- "IC no estimado: clase con un único paciente"
+  r
+ },error=function(e){r$nota <- conditionMessage(e);r})
+}
+auc_tab <- do.call(rbind,lapply(c("is","ich"),function(y) do.call(rbind,lapply(names(scores),function(s) auc_one(y,s)))))
+show(auc_tab)
+```
+
+## Comparación sobre muestra común
+
+Las AUC de muestras diferentes no son directamente comparables. Se repite la tabla en los pacientes con todos los predictores disponibles y desenlace conocido; los ABC ausentes no eliminan la muestra. Si la muestra común pierde eventos, se indica explícitamente. Las diferencias son exclusivamente numéricas.
+
+```{r common_auc}
+avail <- names(scores)[nzchar(scores)&scores %in% names(d)]
+avail <- avail[vapply(scores[avail],function(v) any(is.finite(num(d[[v]]))),logical(1))]
+common <- do.call(rbind,lapply(c("is","ich"),function(y){
+ idx <- which(!is.na(d[[y]]) & Reduce(`&`,lapply(scores[avail],function(v) is.finite(num(d[[v]])))))
+ do.call(rbind,lapply(avail,function(s) auc_one(y,s,idx,boot=FALSE)))
+}))
+show(common)
+```
+
+```{r roc_plot,fig.height=6}
+for(y in c("is","ich")) {
+ plot(c(0,1),c(0,1),type="n",xlab="1 - Especificidad",ylab="Sensibilidad",main=paste("ROC, muestra común:",y),asp=1);abline(0,1,lty=2,col="grey")
+ idx <- which(!is.na(d[[y]]) & Reduce(`&`,lapply(scores[avail],function(v) is.finite(num(d[[v]])))))
+ if(length(unique(d[[y]][idx]))<2) next
+ cols <- grDevices::hcl.colors(length(avail),"Dark 3")
+ for(j in seq_along(avail)) {r <- pROC::roc(d[[y]][idx],d[[scores[[avail[j]]]]][idx],levels=c(0,1),direction="<",quiet=TRUE);lines(1-r$specificities,r$sensitivities,col=cols[j],lwd=2)}
+ legend("bottomright",legend=avail,col=cols,lwd=2,cex=.75,bty="n")
+}
+```
+
+```{r auc_text,results='asis'}
+for(p in list(c("is","TnI_hs","ABC_Stroke"),c("ich","hsCRP","ABC_Bleeding"))) {
+ a <- subset(common,outcome==p[1]&predictor==p[2]); b <- subset(common,outcome==p[1]&predictor==p[3])
+ if(nrow(a)&&is.finite(a$AUC)) cat("\n\n",p[2]," (",p[1],"): AUC ",fmt(a$AUC)," (IC95% ",fmt(a$LI),"–",fmt(a$LS),"), ",a$eventos," eventos en muestra común.\n",sep="")
+ if(nrow(a)&&nrow(b)&&is.finite(a$AUC)&&is.finite(b$AUC)) cat("\n",p[3]," mostró una AUC ",if(b$AUC<a$AUC) "numéricamente inferior" else if(b$AUC>a$AUC) "numéricamente superior" else "idéntica", " a ",p[2]," (",fmt(b$AUC)," frente a ",fmt(a$AUC),"). No se ha contrastado formalmente la diferencia.\n",sep="") else cat("\nNo se puede establecer la comparación ABC correspondiente con los datos disponibles.\n")
+}
+```
+
+# Resumen integrado y limitaciones
+
+```{r conclusion,results='asis'}
+for (pair in pairs) {
+  r <- res[
+    which(
+      res$outcome == pair[1] &
+      res$marcador == pair[2] &
+      res$modelo == "Ajustado"
+    ),
+    ,
+    drop = FALSE
+  ]
+
+  cat(
+    "\n\n- ", pair[2], " / ", pair[1],
+    ": ", interpret(r),
+    sep = ""
+  )
+}
+```
+
+La multiplicidad de análisis es exploratoria, sin ajuste de p; no se interpretará la ausencia de significación como ausencia de efecto. Los datos faltantes pueden inducir sesgo de selección. Las AUC no miden calibración, beneficio clínico neto ni modificación del efecto terapéutico. No se recomienda un umbral de biomarcador ni una estrategia de anticoagulación a partir de este subanálisis. Antes de difusión, verificar adjudicación de eventos, seguimiento, muerte, unidades, límites de cuantificación, temporalidad de muestras y construcción de scores ABC. Los resultados se refieren al subgrupo con biomarcadores disponibles, no necesariamente a todo PRESTIGE.
+
+# Reproducibilidad
+
+```{r session}
+sessionInfo()
+```
