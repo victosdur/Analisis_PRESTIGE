@@ -28,7 +28,7 @@ Análisis exploratorio del subestudio de biomarcadores de PRESTIGE. Se evalúa l
 
 # Preparación y configuración
 
-Colocar `data.xlsx` junto al Rmd y pulsar Knit, o ejecutar `rmarkdown::render("PRESTIGE_subanalisis.Rmd")`. La importación se realiza en cada ejecución. Los parámetros `data_file` y `data_sheet` permiten cambiar el archivo y la hoja. Instalar previamente los paquetes indicados. El codebook recibido no contiene definiciones utilizables. Revisar la correspondencia de `is_event` e `ich_event` con los desenlaces adjudicados, la codificación y la ventana de observación antes de establecer `endpoints_verified = TRUE`. Los resultados sin esta confirmación son provisionales. No se presume que `ist_event` sea equivalente a `is_event`.
+Colocar `data.xlsx` junto al Rmd y pulsar Knit, o ejecutar `rmarkdown::render("PRESTIGE_subanalisis.Rmd")`. La importación se realiza en cada ejecución. Los parámetros `data_file` y `data_sheet` permiten cambiar el archivo y la hoja. Instalar previamente los paquetes indicados. El codebook recibido no contiene definiciones utilizables. Revisar la correspondencia de `ist_event` e `ich_event` con los desenlaces adjudicados, la codificación y la ventana de observación antes de establecer `endpoints_verified = TRUE`. Los resultados sin esta confirmación son provisionales. No se presume que `ist_event` sea equivalente a `ist_event`.
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=FALSE, fig.width=8, fig.height=5)
@@ -59,7 +59,7 @@ if(nzchar(params$abc_file)) {
  }
 }
 d <- as.data.frame(data)
-required <- c("patient_id","treatment","is_event","ich_event","tpni","crpus","ntbnp","gdf15","tpni_loq","gdf15_loq","cha2ds2","hasbled")
+required <- c("patient_id","treatment","ist_event","ich_event","tpni","crpus","ntbnp","gdf15","tpni_loq","gdf15_loq","cha2ds2","hasbled")
 if(length(setdiff(required,names(d)))) stop("Faltan columnas: ",paste(setdiff(required,names(d)),collapse=", "))
 if(anyNA(d$patient_id)||anyDuplicated(d$patient_id)) stop("Revisar identificadores: deben ser únicos y completos")
 fmt <- function(x) ifelse(is.finite(x),formatC(x,digits=2,format="f"),"NE")
@@ -84,7 +84,7 @@ log2pos <- function(x) {x <- num(x); x[!is.finite(x)|x<=0] <- NA_real_; log2(x)}
 
 ```{r audit}
 show(data.frame(variable=names(d), clase=vapply(d,function(x) class(x)[1],""), ausentes=vapply(d,function(x) sum(is.na(x)),integer(1))))
-for(v in intersect(c("treatment","mnp_arm_gr","is_event","ist_event","ich_event","bleed_event","dsdecod"),names(d))) {
+for(v in intersect(c("treatment","mnp_arm_gr","ist_event","ist_event","ich_event","bleed_event","dsdecod"),names(d))) {
  cat("\n",v,"\n"); print(table(d[[v]],useNA="always"))
 }
 ```
@@ -92,7 +92,7 @@ for(v in intersect(c("treatment","mnp_arm_gr","is_event","ist_event","ich_event"
 ```{r prepare}
 d$arm <- factor(toupper(trimws(as.character(d$treatment))),levels=c("CONTROL","DOAC"))
 if(anyNA(d$arm)) stop("Brazo desconocido o ausente")
-d$is <- binary(d$is_event); d$ich <- binary(d$ich_event)
+d$is <- binary(d$ist_event); d$ich <- binary(d$ich_event)
 if(!params$endpoints_verified) cat("ADVERTENCIA: desenlaces pendientes de validación clínica y documental.\n")
 for(y in c("is","ich")) print(table(d$arm,d[[y]],useNA="always"))
 expected <- matrix(c(8,1,1,5),nrow=2,dimnames=list(c("CONTROL","DOAC"),c("is","ich")))
